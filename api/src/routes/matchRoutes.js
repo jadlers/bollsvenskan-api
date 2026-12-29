@@ -4,7 +4,12 @@ import Joi from "@hapi/joi";
 import * as db from "../db.ts";
 import { ratingDiff } from "../elo.ts";
 import { recalculateEloRatingForAllPlayers } from "../quickfix.js";
-import { fetchAllOpenDotaInfo } from "../match.ts";
+import { fetchAllOpenDotaInfo, fetchOpenDotaForMatches } from "../match.ts";
+import {
+  hasOpenDotaApiKey,
+  OpenDotaConfigError,
+  OpenDotaFetchError,
+} from "../external/opendota.ts";
 
 const router = express.Router();
 
@@ -32,7 +37,7 @@ router.post("/", async (req, res, next) => {
 
   if (error) {
     const errorInformation = error.details.map(
-      (d) => d.message.replace(/\"/g, `'`) + " "
+      (d) => d.message.replace(/\"/g, `'`) + " ",
     );
 
     // Bad request, abort and give information about what has to change
@@ -97,13 +102,13 @@ router.post("/", async (req, res, next) => {
       for (let i = 0; i < coolStats.length; i++) {
         const { userId, ...stats } = coolStats[i];
         const userInfo = playersInMatch.find(
-          (player) => player.userId === userId
+          (player) => player.userId === userId,
         );
         await db.addStatsForUserToMatch(
           matchId,
           userId,
           userInfo.eloRating,
-          stats
+          stats,
         );
       }
 
@@ -161,7 +166,7 @@ router.post("/", async (req, res, next) => {
       season,
       dotaMatchId,
       diedFirstBlood,
-      claimedFirstBlood
+      claimedFirstBlood,
     );
 
     // Add teams to the newly created match
@@ -176,13 +181,13 @@ router.post("/", async (req, res, next) => {
     for (let i = 0; i < coolStats.length; i++) {
       const { userId, ...stats } = coolStats[i];
       const userInfo = playersInMatch.find(
-        (player) => player.userId === userId
+        (player) => player.userId === userId,
       );
       await db.addStatsForUserToMatch(
         matchId,
         userId,
         userInfo.eloRating,
-        stats
+        stats,
       );
     }
 
@@ -200,7 +205,7 @@ router.post("/", async (req, res, next) => {
     // 1. Get team average rating
     const teamRatings = teams.map((team) => {
       const ratings = playersInMatch.filter((player) =>
-        team.includes(player.userId)
+        team.includes(player.userId),
       );
       const sumRating = ratings.reduce((acc, cur) => acc + cur.eloRating, 0);
       return sumRating / ratings.length;
@@ -210,7 +215,7 @@ router.post("/", async (req, res, next) => {
     for (let i = 0; i < playersInMatch.length; i++) {
       const { count: numMatches } = await db.getNumberOfMatchesInLeague(
         playersInMatch[i].userId,
-        leagueId
+        leagueId,
       );
       playersInMatch[i].numberOfGamesPlayed = parseInt(numMatches);
     }
@@ -224,7 +229,7 @@ router.post("/", async (req, res, next) => {
           teamRatings[teamIdx],
           teamRatings[teamIdx === 0 ? 1 : 0],
           teamIdx === winner ? true : false,
-          player.numberOfGamesPlayed
+          player.numberOfGamesPlayed,
         );
         const newRating = Math.round(player.eloRating + newRatingChange);
         // 4. Update DB with new rating
@@ -235,7 +240,9 @@ router.post("/", async (req, res, next) => {
     await db.commitTransaction();
     console.log(`Added new match (id=${matchId})`);
 
-    fetchAllOpenDotaInfo(matchId);
+    fetchAllOpenDotaInfo(matchId).catch((err) => {
+      console.error(`Failed to fetch OpenDota info for match ${matchId}:`, err);
+    });
 
     // TODO: Fix the updating of rating above
     await recalculateEloRatingForAllPlayers();
@@ -257,6 +264,13 @@ router.post("/", async (req, res, next) => {
 // app.get("/match/:matchId", async (req, res, next) => {
 
 router.get("/od-fetch/all", async (req, res, next) => {
+  if (!hasOpenDotaApiKey()) {
+    return res.status(503).json({
+      ok: false,
+      msg: "Cannot fetch from OpenDota: OPENDOTA_API_KEY is not configured.",
+    });
+  }
+
   try {
     let matchIds = await db.getMatchesMissingOpenDotaInfo();
 
@@ -269,17 +283,40 @@ router.get("/od-fetch/all", async (req, res, next) => {
 
     console.log(
       "Updating matches (maximum 50, 60 api calls/min limit):",
-      matchIds
+      matchIds,
     );
-    await Promise.all(matchIds.map((matchId) => fetchAllOpenDotaInfo(matchId)));
+    const { updatedMatchIds, failedMatches } =
+      await fetchOpenDotaForMatches(matchIds);
+
+    if (updatedMatchIds.length === 0) {
+      return res.status(502).json({
+        ok: false,
+        msg: `Failed to fetch open-dota data for all ${matchIds.length} matches.`,
+        failedMatches,
+      });
+    }
+
+    const remaining =
+      Math.max(0, initialNumMatches - 50) + failedMatches.length;
+    if (failedMatches.length > 0) {
+      return res.status(207).json({
+        ok: false,
+        msg: `Updated open-dota data for ${updatedMatchIds.length} of ${matchIds.length} matches (${failedMatches.length} failed). ${remaining} remain without date.`,
+        updatedMatchIds,
+        failedMatches,
+      });
+    }
 
     res.status(200).json({
       msg: `Successfully updated open-dota data for ${
-        matchIds.length
+        updatedMatchIds.length
       } matches. ${Math.max(0, initialNumMatches - 50)} remain without date.`,
     });
   } catch (err) {
     console.error(err);
+    if (err instanceof OpenDotaConfigError) {
+      return res.status(503).json({ ok: false, msg: err.message });
+    }
     res.status(500).json({ msg: "Internal server error" });
   }
 });
@@ -294,6 +331,13 @@ router.get("/od-fetch/:matchId", async (req, res, next) => {
     return next();
   }
 
+  if (!hasOpenDotaApiKey()) {
+    return res.status(503).json({
+      ok: false,
+      error: "Cannot fetch from OpenDota: OPENDOTA_API_KEY is not configured.",
+    });
+  }
+
   try {
     const [datetime, heroesPlayed] = await fetchAllOpenDotaInfo(matchId);
     res.status(200).json({
@@ -302,6 +346,12 @@ router.get("/od-fetch/:matchId", async (req, res, next) => {
     });
   } catch (err) {
     console.log(err);
+    if (err instanceof OpenDotaConfigError) {
+      return res.status(503).json({ ok: false, error: err.message });
+    }
+    if (err instanceof OpenDotaFetchError) {
+      return res.status(502).json({ ok: false, error: err.message });
+    }
     res.status(500).json({ error: "Internal server error" });
   }
 });
@@ -315,7 +365,7 @@ router.get("/", async (req, res, next) => {
 
   if (error) {
     const errorInformation = error.details.map(
-      (d) => d.message.replace(/\"/g, `'`) + " "
+      (d) => d.message.replace(/\"/g, `'`) + " ",
     );
     res.status(400).json({ error: errorInformation });
     next();
@@ -374,10 +424,10 @@ router.get("/", async (req, res, next) => {
         // Add first blood phrases
         const fbPhrases = await db.getAllFirstBloodPhrases();
         obj.firstBloodMock = fbPhrases.find(
-          (phrase) => phrase.id == match.first_blood_mock
+          (phrase) => phrase.id == match.first_blood_mock,
         ).phrase;
         obj.firstBloodPraise = fbPhrases.find(
-          (phrase) => phrase.id == match.first_blood_praise
+          (phrase) => phrase.id == match.first_blood_praise,
         ).phrase;
       }
 
